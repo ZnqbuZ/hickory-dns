@@ -267,15 +267,15 @@ impl TcpServer {
         loop {
             let (stream, peer) = self.tcp.accept().await?;
             tokio::spawn(async move {
-                let (mut stream, _) = TcpStream::from_stream(AsyncIoTokioAsStd(stream), peer);
+                let mut stream = TcpStream::from_stream(AsyncIoTokioAsStd(stream), peer);
 
                 while let Some(Ok(msg)) = stream.next().await {
                     println!(
                         "client request from tcp/{peer}: {:?}",
-                        Message::from_vec(msg.bytes())
+                        Message::from_vec(&msg)
                     );
 
-                    let resp = match handler.handle(msg.bytes(), Transport::Tcp).await {
+                    let resp = match handler.handle(&msg, Transport::Tcp).await {
                         Ok(Some(resp)) => resp,
                         Ok(None) => {
                             println!("no response returned from handler for request from {peer}");

@@ -502,7 +502,7 @@ async fn stream_handler(
     stream_timeout: Option<Duration>,
     cx: &ServerContext<impl RequestHandler>,
 ) {
-    let (stream, _) = TcpStream::from_stream(stream, src_addr);
+    let stream = TcpStream::from_stream(stream, src_addr);
     let mut timeout_stream = TimeoutStream::new(stream, stream_timeout);
 
     while let Some(message) = timeout_stream.next().await {
@@ -517,7 +517,7 @@ async fn stream_handler(
 
         // we don't spawn here to limit clients from getting too many resources
         let Some((info, reporter)) = cx
-            .handle_request(Bytes::from(message.into_parts().0), src_addr, protocol)
+            .handle_request(Bytes::from(message), src_addr, protocol)
             .await
         else {
             continue;
