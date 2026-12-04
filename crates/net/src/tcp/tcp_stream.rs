@@ -16,36 +16,25 @@ use std::io;
 
 use futures_util::stream::Stream;
 use futures_util::{self, future::Future, ready};
-use tracing::{debug, trace};
+use tracing::debug;
 
 use crate::proto::op::SerialMessage;
 use crate::runtime::{DnsTcpStream, Time};
 use crate::xfer::{BufDnsStreamHandle, StreamReceiver};
-
-/// Current state of a TCP stream as it's being read.
-enum ReadTcpState {
-    /// Currently reading the length of the TCP packet
-    LenBytes {
-        /// Current position in the buffer
-        pos: usize,
-        /// Buffer of the length to read
-        bytes: [u8; 2],
-    },
-    /// Currently reading the bytes of the DNS packet
-    Bytes {
-        /// Current position while reading the buffer
-        pos: usize,
-        /// buffer being read into
-        bytes: Vec<u8>,
-    },
-}
 
 /// A Stream used for sending data to and from a remote DNS endpoint (client or server).
 #[must_use = "futures do nothing unless polled"]
 pub struct TcpStream<S: DnsTcpStream> {
     socket: S,
     outbound_messages: StreamReceiver,
-    read_state: ReadTcpState,
+    /// Length prefix of the message being read.
+    len_buf: [u8; 2],
+    /// Number of bytes of `len_buf` read so far.
+    len_read: usize,
+    /// Body of the message being read, once its length prefix is complete.
+    body: Vec<u8>,
+    /// Number of bytes of `body` read so far.
+    body_read: usize,
     /// The message being written, with its length prefix.
     write_buf: Vec<u8>,
     /// Number of bytes of `write_buf` written so far.
@@ -84,10 +73,10 @@ impl<S: DnsTcpStream> TcpStream<S> {
         Self {
             socket,
             outbound_messages,
-            read_state: ReadTcpState::LenBytes {
-                pos: 0,
-                bytes: [0u8; 2],
-            },
+            len_buf: [0; 2],
+            len_read: 0,
+            body: Vec::new(),
+            body_read: 0,
             write_buf: Vec::new(),
             written: 0,
             flushing: false,
@@ -188,87 +177,40 @@ impl<S: DnsTcpStream> TcpStream<S> {
     /// Reads the next message, or returns `None` if the peer closed the connection between
     /// messages.
     fn poll_read_message(&mut self, cx: &mut Context<'_>) -> Poll<Option<io::Result<Vec<u8>>>> {
-        let mut socket = Pin::new(&mut self.socket);
-        // this will loop while there is data to read, or the data has been read, or an IO
-        //  event would block
         loop {
-            // Evaluates the next state. If None is the result, then no state change occurs,
-            //  if Some(_) is returned, then that will be used as the next state.
-            let new_state: Option<ReadTcpState> = match &mut self.read_state {
-                ReadTcpState::LenBytes { pos, bytes } => {
-                    // debug!("reading length {}", bytes.len());
-                    let read = ready!(socket.as_mut().poll_read(cx, &mut bytes[*pos..]))?;
-                    if read == 0 {
-                        // the Stream was closed!
-                        debug!("zero bytes read, stream closed?");
-                        //try!(self.socket.shutdown(Shutdown::Both)); // TODO: add generic shutdown function
-
-                        if *pos == 0 {
-                            // Since this is the start of the next message, we have a clean end
-                            return Poll::Ready(None);
-                        } else {
-                            return Poll::Ready(Some(Err(io::Error::new(
-                                io::ErrorKind::BrokenPipe,
-                                "closed while reading length",
-                            ))));
-                        }
-                    }
-                    trace!("in ReadTcpState::LenBytes: {}", pos);
-                    *pos += read;
-
-                    if *pos < bytes.len() {
-                        trace!("remain ReadTcpState::LenBytes: {}", pos);
-                        None
-                    } else {
-                        let length = u16::from_be_bytes(*bytes);
-                        trace!("got length: {}", length);
-                        let mut bytes = vec![0; length as usize];
-                        bytes.resize(length as usize, 0);
-
-                        trace!("move ReadTcpState::Bytes: {}", bytes.len());
-                        Some(ReadTcpState::Bytes { pos: 0, bytes })
-                    }
-                }
-                ReadTcpState::Bytes { pos, bytes } => {
-                    let read = ready!(socket.as_mut().poll_read(cx, &mut bytes[*pos..]))?;
-                    if read == 0 {
-                        // the Stream was closed!
-                        trace!("zero bytes read for message, stream closed?");
-
-                        // Since this is the start of the next message, we have a clean end
-                        // try!(self.socket.shutdown(Shutdown::Both));  // TODO: add generic shutdown function
-                        return Poll::Ready(Some(Err(io::Error::new(
+            if self.len_read < self.len_buf.len() {
+                let socket = Pin::new(&mut self.socket);
+                let read = ready!(socket.poll_read(cx, &mut self.len_buf[self.len_read..]))?;
+                if read == 0 {
+                    return Poll::Ready(match self.len_read {
+                        0 => None,
+                        _ => Some(Err(io::Error::new(
                             io::ErrorKind::BrokenPipe,
-                            "closed while reading message",
-                        ))));
-                    }
-
-                    trace!("in ReadTcpState::Bytes: {}", bytes.len());
-                    *pos += read;
-
-                    if *pos < bytes.len() {
-                        trace!("remain ReadTcpState::Bytes: {}", bytes.len());
-                        None
-                    } else {
-                        trace!("reset ReadTcpState::LenBytes: {}", 0);
-                        Some(ReadTcpState::LenBytes {
-                            pos: 0,
-                            bytes: [0u8; 2],
-                        })
-                    }
+                            "closed while reading length",
+                        ))),
+                    });
                 }
-            };
-
-            // this will move to the next state,
-            //  if it was a completed receipt of bytes, then it will move out the bytes
-            if let Some(state) = new_state {
-                if let ReadTcpState::Bytes { pos, bytes } =
-                    mem::replace(&mut self.read_state, state)
-                {
-                    assert_eq!(pos, bytes.len());
-                    return Poll::Ready(Some(Ok(bytes)));
-                }
+                self.len_read += read;
+                continue;
             }
+
+            let len = usize::from(u16::from_be_bytes(self.len_buf));
+            if self.body_read == len {
+                self.len_read = 0;
+                self.body_read = 0;
+                return Poll::Ready(Some(Ok(mem::take(&mut self.body))));
+            }
+
+            self.body.resize(len, 0);
+            let socket = Pin::new(&mut self.socket);
+            let read = ready!(socket.poll_read(cx, &mut self.body[self.body_read..]))?;
+            if read == 0 {
+                return Poll::Ready(Some(Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "closed while reading message",
+                ))));
+            }
+            self.body_read += read;
         }
     }
 }
@@ -300,6 +242,7 @@ mod tests {
 
     use futures_util::StreamExt;
     use test_support::subscribe;
+    use tokio::io::AsyncWriteExt;
 
     use super::TcpStream;
     use crate::proto::op::SerialMessage;
@@ -345,5 +288,27 @@ mod tests {
             panic!("expected an error for the oversized message");
         };
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[tokio::test]
+    async fn test_tcp_stream_reads_empty_message() {
+        subscribe();
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let server_addr = listener.local_addr().unwrap();
+
+        let tcp = TokioRuntimeProvider::new()
+            .connect_tcp(server_addr, None, None)
+            .await
+            .unwrap();
+        let (mut peer, _) = listener.accept().await.unwrap();
+        let (mut stream, _sender) = TcpStream::from_stream(tcp, server_addr);
+
+        peer.write_all(&[0, 0, 0, 1, 7]).await.unwrap();
+        let empty = stream.next().await.unwrap().unwrap();
+        assert!(empty.bytes().is_empty());
+        let message = stream.next().await.unwrap().unwrap();
+        assert_eq!(message.bytes(), [7]);
     }
 }
