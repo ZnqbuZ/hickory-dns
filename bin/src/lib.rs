@@ -686,7 +686,8 @@ impl ServerSetup<'_> {
             self.server.register(
                 Tcp::new(tcp_listener)
                     .idle_timeout(self.idle_timeout)
-                    .request_timeout(self.request_timeout),
+                    .request_timeout(self.request_timeout)
+                    .response_timeout(self.response_timeout),
             );
         }
 
@@ -723,7 +724,8 @@ impl ServerSetup<'_> {
                 Tls::new(tls_listener, Arc::new(tls_config))
                     .handshake_timeout(self.handshake_timeout)
                     .idle_timeout(self.idle_timeout)
-                    .request_timeout(self.request_timeout),
+                    .request_timeout(self.request_timeout)
+                    .response_timeout(self.response_timeout),
             );
         }
         Ok(())

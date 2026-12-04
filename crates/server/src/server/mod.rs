@@ -260,18 +260,21 @@ pub struct Tcp<L: DnsTcpListener> {
     listener: L,
     idle_timeout: Option<Duration>,
     request_timeout: Option<Duration>,
+    response_timeout: Option<Duration>,
 }
 
 impl<L: DnsTcpListener> Tcp<L> {
     /// Constructs a new TCP transport.
     ///
     /// The `listener` must be already bound to the desired local address.
-    /// Timeouts default to [`DEFAULT_IDLE_TIMEOUT`] and [`DEFAULT_REQUEST_TIMEOUT`].
+    /// Timeouts default to [`DEFAULT_IDLE_TIMEOUT`], [`DEFAULT_REQUEST_TIMEOUT`] and
+    /// [`DEFAULT_RESPONSE_TIMEOUT`].
     pub fn new(listener: L) -> Self {
         Self {
             listener,
             idle_timeout: Some(DEFAULT_IDLE_TIMEOUT),
             request_timeout: Some(DEFAULT_REQUEST_TIMEOUT),
+            response_timeout: Some(DEFAULT_RESPONSE_TIMEOUT),
         }
     }
 
@@ -291,6 +294,14 @@ impl<L: DnsTcpListener> Tcp<L> {
             ..self
         }
     }
+
+    /// Sets the timeout for sending a complete response; pass `None` to disable it.
+    pub fn response_timeout(self, response_timeout: Option<Duration>) -> Self {
+        Self {
+            response_timeout,
+            ..self
+        }
+    }
 }
 
 impl<L: DnsTcpListener> SealedTransport for Tcp<L> {
@@ -299,6 +310,7 @@ impl<L: DnsTcpListener> SealedTransport for Tcp<L> {
             mut listener,
             idle_timeout,
             request_timeout,
+            response_timeout,
         } = self;
 
         let mut inner_join_set = JoinSet::new();
@@ -341,6 +353,7 @@ impl<L: DnsTcpListener> SealedTransport for Tcp<L> {
                     Protocol::Tcp,
                     idle_timeout,
                     request_timeout,
+                    response_timeout,
                     &cx,
                 )
                 .await;
@@ -370,6 +383,7 @@ pub struct Tls<L: DnsTcpListener> {
     handshake_timeout: Option<Duration>,
     idle_timeout: Option<Duration>,
     request_timeout: Option<Duration>,
+    response_timeout: Option<Duration>,
 }
 
 #[cfg(feature = "__tls")]
@@ -378,7 +392,7 @@ impl<L: DnsTcpListener> Tls<L> {
     ///
     /// The `listener` must already be bound to a local address, and `tls_config` should enable the
     /// `dot` ALPN protocol. Timeouts default to [`DEFAULT_HANDSHAKE_TIMEOUT`],
-    /// [`DEFAULT_IDLE_TIMEOUT`] and [`DEFAULT_REQUEST_TIMEOUT`].
+    /// [`DEFAULT_IDLE_TIMEOUT`], [`DEFAULT_REQUEST_TIMEOUT`] and [`DEFAULT_RESPONSE_TIMEOUT`].
     pub fn new(listener: L, tls_config: Arc<ServerConfig>) -> Self {
         Self {
             listener,
@@ -386,6 +400,7 @@ impl<L: DnsTcpListener> Tls<L> {
             handshake_timeout: Some(DEFAULT_HANDSHAKE_TIMEOUT),
             idle_timeout: Some(DEFAULT_IDLE_TIMEOUT),
             request_timeout: Some(DEFAULT_REQUEST_TIMEOUT),
+            response_timeout: Some(DEFAULT_RESPONSE_TIMEOUT),
         }
     }
 
@@ -413,6 +428,14 @@ impl<L: DnsTcpListener> Tls<L> {
             ..self
         }
     }
+
+    /// Sets the timeout for sending a complete response; pass `None` to disable it.
+    pub fn response_timeout(self, response_timeout: Option<Duration>) -> Self {
+        Self {
+            response_timeout,
+            ..self
+        }
+    }
 }
 
 #[cfg(feature = "__tls")]
@@ -424,6 +447,7 @@ impl<L: DnsTcpListener> SealedTransport for Tls<L> {
             handshake_timeout,
             idle_timeout,
             request_timeout,
+            response_timeout,
         } = self;
 
         let tls_acceptor = TlsAcceptor::from(tls_config);
@@ -488,6 +512,7 @@ impl<L: DnsTcpListener> SealedTransport for Tls<L> {
                     Protocol::Tls,
                     idle_timeout,
                     request_timeout,
+                    response_timeout,
                     &cx,
                 )
                 .await;
@@ -513,6 +538,7 @@ impl<L: DnsTcpListener + fmt::Debug> fmt::Debug for Tls<L> {
             handshake_timeout,
             idle_timeout,
             request_timeout,
+            response_timeout,
         } = self;
 
         f.debug_struct("Tls")
@@ -520,20 +546,23 @@ impl<L: DnsTcpListener + fmt::Debug> fmt::Debug for Tls<L> {
             .field("handshake_timeout", handshake_timeout)
             .field("idle_timeout", idle_timeout)
             .field("request_timeout", request_timeout)
+            .field("response_timeout", response_timeout)
             .finish_non_exhaustive()
     }
 }
 
 /// Serves the requests on a TCP or TLS connection one at a time, until the peer closes it.
 ///
-/// The connection is closed if no request starts within `idle_timeout`, or if a request is not
-/// received within `request_timeout` once it has started.
+/// The connection is closed if no request starts within `idle_timeout`, if a request is not
+/// received within `request_timeout` once it has started, or if a response is not sent within
+/// `response_timeout`.
 async fn stream_handler(
     stream: impl DnsTcpStream,
     src_addr: SocketAddr,
     protocol: Protocol,
     idle_timeout: Option<Duration>,
     request_timeout: Option<Duration>,
+    response_timeout: Option<Duration>,
     cx: &ServerContext<impl RequestHandler>,
 ) {
     let mut stream = TcpStream::from_stream(stream, src_addr);
@@ -573,10 +602,14 @@ async fn stream_handler(
             continue;
         };
 
-        match stream.send(info.bytes).await {
-            Ok(()) => reporter.report(&info.header),
-            Err(error) => {
+        match optional_timeout(response_timeout, stream.send(info.bytes)).await {
+            Ok(Ok(())) => reporter.report(&info.header),
+            Ok(Err(error)) => {
                 warn!(%src_addr, %error, "failed to send {protocol} response");
+                return;
+            }
+            Err(_) => {
+                debug!(%src_addr, "timeout sending {protocol} response");
                 return;
             }
         }
@@ -1037,7 +1070,7 @@ mod tests {
     use test_support::subscribe;
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
-        net::{TcpListener, TcpStream, UdpSocket},
+        net::{TcpListener, TcpSocket, TcpStream, UdpSocket},
         time::{sleep, timeout},
     };
 
@@ -1200,6 +1233,40 @@ mod tests {
             let mut response = vec![0; usize::from(len)];
             stream.read_exact(&mut response).await.unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn tcp_response_timeout() {
+        subscribe();
+        let socket = TcpSocket::new_v4().unwrap();
+        socket.set_send_buffer_size(4096).unwrap();
+        socket.bind(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+        let addr = socket.local_addr().unwrap();
+        let transport = Tcp::new(socket.listen(1).unwrap())
+            .idle_timeout(None)
+            .request_timeout(None)
+            .response_timeout(Some(Duration::from_millis(200)));
+        tokio::spawn(transport.run(Arc::new(ServerContext::new(Catalog::new()))));
+
+        let socket = TcpSocket::new_v4().unwrap();
+        socket.set_recv_buffer_size(4096).unwrap();
+        let mut stream = socket.connect(addr).await.unwrap();
+
+        // Send requests without reading the responses, until writing them blocks.
+        let request = tcp_query();
+        for _ in 0..4096 {
+            if stream.write_all(&request).await.is_err() {
+                break;
+            }
+        }
+
+        // Only start reading once the response timeout has elapsed.
+        sleep(Duration::from_secs(1)).await;
+        let mut buf = Vec::new();
+        timeout(Duration::from_secs(5), stream.read_to_end(&mut buf))
+            .await
+            .expect("connection not closed while the response was not read")
+            .ok();
     }
 
     /// Encodes a query for the root NS records, with its TCP length prefix.
