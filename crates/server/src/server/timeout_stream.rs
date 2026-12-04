@@ -32,6 +32,11 @@ impl<S> TimeoutStream<S> {
         }
     }
 
+    /// Returns the wrapped stream.
+    pub fn get_mut(&mut self) -> &mut S {
+        &mut self.stream
+    }
+
     fn timeout(timeout_duration: Option<Duration>) -> Option<Pin<Box<Sleep>>> {
         timeout_duration.map(|timeout_duration| Box::pin(sleep(timeout_duration)))
     }
