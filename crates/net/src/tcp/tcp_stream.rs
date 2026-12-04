@@ -22,6 +22,9 @@ use crate::proto::op::SerialMessage;
 use crate::runtime::{DnsTcpStream, Time};
 use crate::xfer::{BufDnsStreamHandle, StreamReceiver};
 
+/// The most bytes of a message body read at once, so the buffer grows as bytes arrive.
+const READ_CHUNK: usize = 4096;
+
 /// A Stream used for sending data to and from a remote DNS endpoint (client or server).
 #[must_use = "futures do nothing unless polled"]
 pub struct TcpStream<S: DnsTcpStream> {
@@ -33,8 +36,6 @@ pub struct TcpStream<S: DnsTcpStream> {
     len_read: usize,
     /// Body of the message being read, once its length prefix is complete.
     body: Vec<u8>,
-    /// Number of bytes of `body` read so far.
-    body_read: usize,
     /// The message being written, with its length prefix.
     write_buf: Vec<u8>,
     /// Number of bytes of `write_buf` written so far.
@@ -76,7 +77,6 @@ impl<S: DnsTcpStream> TcpStream<S> {
             len_buf: [0; 2],
             len_read: 0,
             body: Vec::new(),
-            body_read: 0,
             write_buf: Vec::new(),
             written: 0,
             flushing: false,
@@ -195,22 +195,25 @@ impl<S: DnsTcpStream> TcpStream<S> {
             }
 
             let len = usize::from(u16::from_be_bytes(self.len_buf));
-            if self.body_read == len {
+            let start = self.body.len();
+            if start == len {
                 self.len_read = 0;
-                self.body_read = 0;
                 return Poll::Ready(Some(Ok(mem::take(&mut self.body))));
             }
 
-            self.body.resize(len, 0);
-            let socket = Pin::new(&mut self.socket);
-            let read = ready!(socket.poll_read(cx, &mut self.body[self.body_read..]))?;
-            if read == 0 {
+            self.body.resize(len.min(start + READ_CHUNK), 0);
+            let result = Pin::new(&mut self.socket).poll_read(cx, &mut self.body[start..]);
+            let read = match &result {
+                Poll::Ready(Ok(read)) => *read,
+                _ => 0,
+            };
+            self.body.truncate(start + read);
+            if ready!(result)? == 0 {
                 return Poll::Ready(Some(Err(io::Error::new(
                     io::ErrorKind::BrokenPipe,
                     "closed while reading message",
                 ))));
             }
-            self.body_read += read;
         }
     }
 }
