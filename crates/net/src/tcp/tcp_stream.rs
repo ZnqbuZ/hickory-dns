@@ -15,7 +15,7 @@ use core::time::Duration;
 use std::io;
 
 use futures_util::stream::Stream;
-use futures_util::{self, future::Future, ready};
+use futures_util::{self, Sink, SinkExt, future::Future, ready};
 use tracing::debug;
 
 use crate::proto::op::SerialMessage;
@@ -36,12 +36,10 @@ pub struct TcpStream<S: DnsTcpStream> {
     len_read: usize,
     /// Body of the message being read, once its length prefix is complete.
     body: Vec<u8>,
-    /// The message being written, with its length prefix.
+    /// Messages to write, each with its length prefix.
     write_buf: Vec<u8>,
     /// Number of bytes of `write_buf` written so far.
     written: usize,
-    /// Whether `write_buf` was fully written but not flushed yet.
-    flushing: bool,
     /// Whether the peer closed the connection while messages were still being written.
     read_closed: bool,
     peer_addr: SocketAddr,
@@ -81,7 +79,6 @@ impl<S: DnsTcpStream> TcpStream<S> {
             body: Vec::new(),
             write_buf: Vec::new(),
             written: 0,
-            flushing: false,
             read_closed: false,
             peer_addr,
         }
@@ -128,26 +125,10 @@ impl<S: DnsTcpStream> TcpStream<S> {
     /// Writes queued messages until all are written and flushed, or the socket is not ready.
     fn poll_write_queued(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         loop {
-            if self.written < self.write_buf.len() {
-                let socket = Pin::new(&mut self.socket);
-                let wrote = ready!(socket.poll_write(cx, &self.write_buf[self.written..]))?;
-                if wrote == 0 {
-                    return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
-                }
-                self.written += wrote;
-                continue;
-            }
-
-            if self.flushing {
-                ready!(Pin::new(&mut self.socket).poll_flush(cx))?;
-                self.flushing = false;
-                self.write_buf = Vec::new();
-                self.written = 0;
-            }
-
+            ready!(self.poll_ready_unpin(cx))?;
             let Poll::Ready(Some(message)) = Pin::new(&mut self.outbound_messages).poll_next(cx)
             else {
-                return Poll::Ready(Ok(()));
+                break;
             };
 
             let (buffer, dst) = message.into();
@@ -159,22 +140,27 @@ impl<S: DnsTcpStream> TcpStream<S> {
                 )));
             }
 
-            let Ok(len) = u16::try_from(buffer.len()) else {
-                return Poll::Ready(Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!(
-                        "message of {} bytes does not fit the 16-bit TCP length prefix",
-                        buffer.len()
-                    ),
-                )));
-            };
-
             debug!("sending message len: {} to: {}", buffer.len(), dst);
-            self.write_buf.reserve_exact(2 + buffer.len());
-            self.write_buf.extend_from_slice(&len.to_be_bytes());
-            self.write_buf.extend_from_slice(&buffer);
-            self.flushing = true;
+            self.start_send_unpin(buffer)?;
         }
+
+        self.poll_flush_unpin(cx)
+    }
+
+    /// Writes the buffered messages to the socket, without flushing it.
+    fn poll_write_buf(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        while self.written < self.write_buf.len() {
+            let socket = Pin::new(&mut self.socket);
+            let wrote = ready!(socket.poll_write(cx, &self.write_buf[self.written..]))?;
+            if wrote == 0 {
+                return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
+            }
+            self.written += wrote;
+        }
+
+        self.write_buf.clear();
+        self.written = 0;
+        Poll::Ready(Ok(()))
     }
 
     /// Reads the next message, or returns `None` if the peer closed the connection between
@@ -250,6 +236,42 @@ impl<S: DnsTcpStream> Stream for TcpStream<S> {
             }
             None => Poll::Ready(None),
         }
+    }
+}
+
+impl<S: DnsTcpStream> Sink<Vec<u8>> for TcpStream<S> {
+    type Error = io::Error;
+
+    /// Ready once the previous messages have been written to the socket.
+    fn poll_ready(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.poll_write_buf(cx)
+    }
+
+    fn start_send(mut self: Pin<&mut Self>, message: Vec<u8>) -> io::Result<()> {
+        let Ok(len) = u16::try_from(message.len()) else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "message of {} bytes does not fit the 16-bit TCP length prefix",
+                    message.len()
+                ),
+            ));
+        };
+
+        self.write_buf.reserve(2 + message.len());
+        self.write_buf.extend_from_slice(&len.to_be_bytes());
+        self.write_buf.extend_from_slice(&message);
+        Ok(())
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        ready!(self.poll_write_buf(cx))?;
+        Pin::new(&mut self.socket).poll_flush(cx)
+    }
+
+    fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        ready!(self.as_mut().poll_flush(cx))?;
+        Pin::new(&mut self.socket).poll_close(cx)
     }
 }
 
