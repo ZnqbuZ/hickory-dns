@@ -13,7 +13,7 @@ use core::pin::Pin;
 use core::task::{Context, Poll};
 use std::io;
 
-use futures_util::{Sink, Stream, ready};
+use futures_util::{Sink, Stream, future::poll_fn, ready};
 
 use crate::runtime::DnsTcpStream;
 
@@ -62,6 +62,24 @@ impl<S: DnsTcpStream> TcpStream<S> {
     /// Returns the address of the peer connection.
     pub fn peer_addr(&self) -> SocketAddr {
         self.peer_addr
+    }
+
+    /// Waits until the next message has started to arrive.
+    ///
+    /// Returns `false` if the peer closed the connection before it did. This tells how long the
+    /// connection has been idle apart from how long a message takes to arrive.
+    pub fn poll_wait(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<bool>> {
+        if self.len_read == 0 {
+            let socket = Pin::new(&mut self.socket);
+            self.len_read = ready!(socket.poll_read(cx, &mut self.len_buf))?;
+        }
+
+        Poll::Ready(Ok(self.len_read > 0))
+    }
+
+    /// Waits until the next message has started to arrive; see [`Self::poll_wait()`].
+    pub async fn wait(&mut self) -> io::Result<bool> {
+        poll_fn(|cx| self.poll_wait(cx)).await
     }
 
     /// Writes the buffered messages to the socket, without flushing it.
